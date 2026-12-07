@@ -2,12 +2,15 @@ import streamlit as st
 from groq import Groq
 import pypdf
 import io
+import json
+import re
 from fpdf import FPDF
+from audit_rules_global import run_global_3way_audit, SAMPLE_US_COLDCHAIN_PACKET
 
 # 1. Page Configuration & Professional Styling
 st.set_page_config(
-    page_title="FreightCheck AI | Logistics Document Auditor", 
-    page_icon="📦", 
+    page_title="FreightCheck AI | Global Logistics Document Auditor",
+    page_icon="📦",
     layout="wide"
 )
 
@@ -23,20 +26,20 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 st.title("📦 FreightCheck AI")
-st.caption("Enterprise Logistics Document Auditor & Discrepancy Detection Engine (Powered by Groq High-Speed Inference)")
+st.caption("Enterprise Logistics Document Auditor & 3-Way Discrepancy Engine (India Domestic & Global US/UK)")
 
-# 2. PDF Generator Helper (Formatted headers & safe ASCII mapping)
-def create_pdf_report(report_text: str) -> bytes:
+# 2. PDF Generator Helper (Supports INR, USD $, and GBP £)
+def create_pdf_report(report_text: str, title: str = "FreightCheck AI - Forensic Audit Report") -> bytes:
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
-    
+
     # Title Header
     pdf.set_font("Helvetica", "B", 15)
-    pdf.cell(w=pdf.epw, h=9, text="FreightCheck AI - Forensic Audit Report", align="C", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(w=pdf.epw, h=9, text=title, align="C", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(3)
-    
-    # Replace non-latin symbols
+
+    # Map symbols safely for Latin-1 PDF output ($ and £ are natively supported in Latin-1)
     text_clean = (
         report_text.replace("₹", "INR ")
         .replace("➔", "->")
@@ -49,31 +52,50 @@ def create_pdf_report(report_text: str) -> bytes:
         .replace("📥", "")
     )
     clean_encoded = text_clean.encode("latin-1", "replace").decode("latin-1")
-    
+
     for line in clean_encoded.split("\n"):
         line_str = line.strip()
         if not line_str or set(line_str).issubset({"-", "|", " "}):
             if not line_str:
                 pdf.ln(2)
             continue
-            
+
         pdf.set_x(pdf.l_margin)
-        
-        # Check for Markdown Section Headers
+
         if line_str.startswith("###"):
             header_text = line_str.lstrip("#").strip()
             pdf.ln(2)
             pdf.set_font("Helvetica", "B", 11)
             pdf.multi_cell(w=pdf.epw, h=6, text=header_text, new_x="LMARGIN", new_y="NEXT")
             pdf.set_font("Helvetica", size=9)
-        elif line_str.startswith("**Verdict:"):
+        elif line_str.startswith("**Verdict:") or line_str.startswith("Verdict:"):
             pdf.set_font("Helvetica", "B", 10)
             pdf.multi_cell(w=pdf.epw, h=5, text=line_str.replace("**", ""), new_x="LMARGIN", new_y="NEXT")
             pdf.set_font("Helvetica", size=9)
         else:
-            pdf.multi_cell(w=pdf.epw, h=4.5, text=line_str, new_x="LMARGIN", new_y="NEXT")
-        
+            pdf.multi_cell(w=pdf.epw, h=4.5, text=line_str.replace("**", ""), new_x="LMARGIN", new_y="NEXT")
+
     return bytes(pdf.output())
+
+
+def extract_text_from_file(uploaded_file) -> str:
+    uploaded_file.seek(0)
+    text = ""
+    if uploaded_file.name.lower().endswith(".pdf"):
+        pdf_reader = pypdf.PdfReader(io.BytesIO(uploaded_file.read()))
+        for page in pdf_reader.pages:
+            text += (page.extract_text() or "") + "\n"
+    else:
+        text = uploaded_file.read().decode("utf-8", errors="ignore")
+    return text.strip()
+
+
+def parse_llm_json(raw_text: str) -> dict:
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    return json.loads(cleaned)
+
 
 # 3. Secure API Key Retrieval
 try:
@@ -81,6 +103,7 @@ try:
 except Exception:
     GROQ_API_KEY = None
 
+# 4. Domestic Sample Reports
 SAMPLE_AUDIT_TEXT = """### 1. Document Classification & Key Extraction
 
 - Document Type: Lorry Receipt / Consignment Note (Bilty)
@@ -161,81 +184,245 @@ Verdict: HOLD FOR REVIEW
 - Issue corrected invoice removing INR 2,000 math gap and charging 5% IGST.
 - Re-generate valid E-Way Bill before road transit clearance."""
 
-# 4. Main Workspace
-col_upload, col_result = st.columns([1, 1], gap="medium")
+# 5. Market Mode Selector
+market_mode = st.radio(
+    "Select Audit Region & Ruleset:",
+    ["🌎 Global US / UK (USD $ / GBP £ — 3-Way Match)", "🇮🇳 India Domestic (INR — LR / E-Way / GST)"],
+    horizontal=True
+)
+st.markdown("---")
 
-with col_upload:
-    st.subheader("1. Upload Document")
-    uploaded_file = st.file_uploader(
-        "Upload Lorry Receipt (LR), Bill of Lading (BL), or Freight Invoice",
-        type=["pdf", "txt"]
-    )
-    
-    st.markdown("---")
-    st.markdown("**Quick Client Demo**")
-    col_btn1, col_btn2 = st.columns(2)
-    with col_btn1:
-        demo_btn_1 = st.button("⚡ Load Sample 1 (LR)", use_container_width=True)
-    with col_btn2:
-        demo_btn_2 = st.button("⚡ Load Sample 2 (Invoice)", use_container_width=True)
+# ==============================================================================
+# MODE A: GLOBAL US / UK 3-WAY AUDIT ENGINE
+# ==============================================================================
+if market_mode.startswith("🌎"):
+    col_upload, col_result = st.columns([1, 1], gap="medium")
 
-    if uploaded_file is not None:
-        st.info(f"📄 File loaded: **{uploaded_file.name}** ({uploaded_file.size / 1024:.1f} KB)")
+    with col_upload:
+        st.subheader("1. Upload Shipment Packet (US / UK)")
+        currency_opt = st.selectbox("Default Currency", ["USD ($)", "GBP (£)"])
+        default_curr = "GBP" if "GBP" in currency_opt else "USD"
 
-with col_result:
-    st.subheader("2. Audit & Compliance Analysis")
-    
-    # CASE A: Demo Buttons Clicked
-    if demo_btn_1:
-        st.success("✅ Sample 1 Loaded: Deccan Express Consignment Note")
-        st.markdown(SAMPLE_AUDIT_TEXT)
-        pdf_bytes = create_pdf_report(SAMPLE_AUDIT_TEXT)
-        st.download_button(
-            label="📥 Download Audit Summary (.pdf)",
-            data=pdf_bytes,
-            file_name="FreightCheck_Audit_Sample_LR.pdf",
-            mime="application/pdf",
-            use_container_width=True
-        )
-    elif demo_btn_2:
-        st.success("✅ Sample 2 Loaded: Surya Roadways Freight Invoice")
-        st.markdown(SAMPLE_3_AUDIT_TEXT)
-        pdf_bytes = create_pdf_report(SAMPLE_3_AUDIT_TEXT)
-        st.download_button(
-            label="📥 Download Audit Summary (.pdf)",
-            data=pdf_bytes,
-            file_name="FreightCheck_Audit_Sample_Invoice.pdf",
-            mime="application/pdf",
-            use_container_width=True
+        uploaded_files = st.file_uploader(
+            "Upload Rate Confirmation, BOL / Signed POD, and Carrier Invoice (1 or multiple files)",
+            type=["pdf", "txt"],
+            accept_multiple_files=True,
+            key="global_uploader"
         )
 
-    # CASE B: Custom File Uploaded
-    elif uploaded_file is not None:
-        audit_button = st.button("🔍 Run Full Logistics Audit", type="primary", use_container_width=True)
-        
-        if audit_button:
-            if not GROQ_API_KEY:
-                st.error("Setup Incomplete: Please add `GROQ_API_KEY` to your Streamlit Cloud Secrets dashboard.")
-                st.stop()
+        st.markdown("---")
+        st.markdown("**Quick Client Demo (US Cold-Chain 3-Way Match)**")
+        demo_us_btn = st.button("⚡ Load Sample US Cold-Chain Packet (USD)", use_container_width=True)
 
-            try:
-                uploaded_file.seek(0)
-                extracted_text = ""
-                if uploaded_file.name.lower().endswith(".pdf"):
-                    pdf_reader = pypdf.PdfReader(io.BytesIO(uploaded_file.read()))
-                    for page in pdf_reader.pages:
-                        extracted_text += page.extract_text() or ""
-                else:
-                    extracted_text = uploaded_file.read().decode("utf-8", errors="ignore")
-            except Exception as e:
-                st.error(f"Error reading document: {e}")
-                st.stop()
+        if uploaded_files:
+            st.info(f"📄 {len(uploaded_files)} file(s) ready: " + ", ".join([f.name for f in uploaded_files]))
 
-            if not extracted_text.strip():
-                st.error("The uploaded document contains no readable text. Please try another file.")
-                st.stop()
+    with col_result:
+        st.subheader("2. 3-Way Forensic Audit & Short-Pay Report")
 
-            ai_prompt = f"""You are an expert freight and logistics compliance auditor. Conduct a rigorous, forensic audit of the attached freight document text.
+        if demo_us_btn:
+            audit_res = run_global_3way_audit(SAMPLE_US_COLDCHAIN_PACKET)
+            sym = audit_res["symbol"]
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Billed Total", f"{sym}{audit_res['invoice_total']:,.2f}")
+            m2.metric("Approved Payout", f"{sym}{audit_res['approved_payable']:,.2f}")
+            m3.metric("Overcharge Caught", f"{sym}{audit_res['total_overcharge']:,.2f}")
+
+            st.markdown(audit_res["markdown_report"])
+            pdf_bytes = create_pdf_report(
+                audit_res["markdown_report"],
+                title="FreightCheck AI - Global 3-Way Freight Audit Report"
+            )
+            st.download_button(
+                label="📥 Download Short-Pay Audit Report (.pdf)",
+                data=pdf_bytes,
+                file_name="FreightCheck_US_Sample_Audit.pdf",
+                mime="application/pdf",
+                use_container_width=True
+            )
+
+        elif uploaded_files:
+            run_global_btn = st.button("🔍 Run Global 3-Way Audit", type="primary", use_container_width=True)
+
+            if run_global_btn:
+                if not GROQ_API_KEY:
+                    st.error("Setup Incomplete: Please add `GROQ_API_KEY` to your Streamlit Cloud Secrets dashboard.")
+                    st.stop()
+
+                combined_docs = []
+                for f in uploaded_files:
+                    try:
+                        txt = extract_text_from_file(f)
+                        if txt:
+                            combined_docs.append(f"=== DOCUMENT: {f.name} ===\n{txt}")
+                    except Exception as e:
+                        st.error(f"Error reading {f.name}: {e}")
+                        st.stop()
+
+                full_doc_text = "\n\n".join(combined_docs)
+                if not full_doc_text.strip():
+                    st.error("No readable text found in the uploaded files.")
+                    st.stop()
+
+                extraction_prompt = f"""You are a precision freight document parser for US and UK logistics.
+Extract structured data from the freight documents below (which may include a Rate Confirmation, Bill of Lading / POD, Lumper Receipt, and Carrier Invoice).
+Return ONLY valid JSON matching this exact schema (use null or 0 if a field is missing; do not include markdown commentary):
+
+{{
+  "currency": "USD or GBP (default to {default_curr} if unclear)",
+  "shipment_join_keys": {{
+    "carrier_name": "string",
+    "carrier_scac": "string",
+    "carrier_mc_number": "string",
+    "load_number": "string",
+    "bol_number": "string",
+    "pro_number": "string"
+  }},
+  "rate_confirmation": {{
+    "mode": "FTL | LTL | REEFER",
+    "origin": "City, State/Postcode",
+    "destination": "City, State/Postcode",
+    "base_linehaul": 0.0,
+    "fuel_surcharge_type": "INCLUDED | SEPARATE | UNKNOWN",
+    "fuel_surcharge_amount": 0.0,
+    "free_detention_hours": 2.0,
+    "detention_rate_per_hour": 75.0
+  }},
+  "bol_and_pod": {{
+    "declared_weight_lbs": 0.0,
+    "declared_freight_class": "string",
+    "delivery_in_time": "YYYY-MM-DDTHH:MM:SS or null",
+    "delivery_out_time": "YYYY-MM-DDTHH:MM:SS or null",
+    "receiver_signature_present": true,
+    "osd_notations": "NONE or exact shortage/damage text",
+    "lumper_receipt_attached": false,
+    "lumper_receipt_amount": 0.0,
+    "wi_certificate_attached": false
+  }},
+  "carrier_invoice": {{
+    "invoice_number": "string",
+    "invoice_date": "string",
+    "billed_weight_lbs": 0.0,
+    "billed_freight_class": "string",
+    "line_items": [
+      {{"code": "LINEHAUL | FSC | DETENTION | LUMPER | OTHER", "description": "string", "amount": 0.0}}
+    ],
+    "invoice_total": 0.0
+  }}
+}}
+
+DOCUMENTS:
+\"\"\"
+{full_doc_text}
+\"\"\"
+"""
+                with st.spinner("Extracting 3-Way Match fields & running deterministic audit rules..."):
+                    try:
+                        groq_client = Groq(api_key=GROQ_API_KEY)
+                        completion = groq_client.chat.completions.create(
+                            model="openai/gpt-oss-120b",
+                            messages=[{"role": "user", "content": extraction_prompt}],
+                            temperature=0.0,
+                        )
+                        raw_json = completion.choices[0].message.content or "{}"
+                        structured_data = parse_llm_json(raw_json)
+                        if not structured_data.get("currency"):
+                            structured_data["currency"] = default_curr
+
+                        audit_res = run_global_3way_audit(structured_data)
+                        sym = audit_res["symbol"]
+
+                        m1, m2, m3 = st.columns(3)
+                        m1.metric("Billed Total", f"{sym}{audit_res['invoice_total']:,.2f}")
+                        m2.metric("Approved Payout", f"{sym}{audit_res['approved_payable']:,.2f}")
+                        m3.metric("Overcharge Caught", f"{sym}{audit_res['total_overcharge']:,.2f}")
+
+                        st.markdown(audit_res["markdown_report"])
+                        pdf_output = create_pdf_report(
+                            audit_res["markdown_report"],
+                            title="FreightCheck AI - Global 3-Way Freight Audit Report"
+                        )
+                        st.download_button(
+                            label="📥 Download Short-Pay Audit Report (.pdf)",
+                            data=pdf_output,
+                            file_name=f"FreightCheck_Global_Audit_{uploaded_files[0].name}.pdf",
+                            mime="application/pdf",
+                            use_container_width=True
+                        )
+                    except Exception as err:
+                        st.error(f"Global Audit Error: {err}")
+        else:
+            st.info("Upload a Rate Confirmation, BOL/POD, and Carrier Invoice on the left—or click the US Cold-Chain sample button to test the 3-way engine.")
+
+# ==============================================================================
+# MODE B: INDIA DOMESTIC ENGINE (ORIGINAL WORKFLOW PRESERVED)
+# ==============================================================================
+else:
+    col_upload, col_result = st.columns([1, 1], gap="medium")
+
+    with col_upload:
+        st.subheader("1. Upload Document")
+        uploaded_file = st.file_uploader(
+            "Upload Lorry Receipt (LR), Bill of Lading (BL), or Freight Invoice",
+            type=["pdf", "txt"],
+            key="india_uploader"
+        )
+
+        st.markdown("---")
+        st.markdown("**Quick Client Demo**")
+        col_btn1, col_btn2 = st.columns(2)
+        with col_btn1:
+            demo_btn_1 = st.button("⚡ Load Sample 1 (LR)", use_container_width=True)
+        with col_btn2:
+            demo_btn_2 = st.button("⚡ Load Sample 2 (Invoice)", use_container_width=True)
+
+        if uploaded_file is not None:
+            st.info(f"📄 File loaded: **{uploaded_file.name}** ({uploaded_file.size / 1024:.1f} KB)")
+
+    with col_result:
+        st.subheader("2. Audit & Compliance Analysis")
+
+        if demo_btn_1:
+            st.success("✅ Sample 1 Loaded: Deccan Express Consignment Note")
+            st.markdown(SAMPLE_AUDIT_TEXT)
+            pdf_bytes = create_pdf_report(SAMPLE_AUDIT_TEXT)
+            st.download_button(
+                label="📥 Download Audit Summary (.pdf)",
+                data=pdf_bytes,
+                file_name="FreightCheck_Audit_Sample_LR.pdf",
+                mime="application/pdf",
+                use_container_width=True
+            )
+        elif demo_btn_2:
+            st.success("✅ Sample 2 Loaded: Surya Roadways Freight Invoice")
+            st.markdown(SAMPLE_3_AUDIT_TEXT)
+            pdf_bytes = create_pdf_report(SAMPLE_3_AUDIT_TEXT)
+            st.download_button(
+                label="📥 Download Audit Summary (.pdf)",
+                data=pdf_bytes,
+                file_name="FreightCheck_Audit_Sample_Invoice.pdf",
+                mime="application/pdf",
+                use_container_width=True
+            )
+        elif uploaded_file is not None:
+            audit_button = st.button("🔍 Run Full Logistics Audit", type="primary", use_container_width=True)
+
+            if audit_button:
+                if not GROQ_API_KEY:
+                    st.error("Setup Incomplete: Please add `GROQ_API_KEY` to your Streamlit Cloud Secrets dashboard.")
+                    st.stop()
+
+                try:
+                    extracted_text = extract_text_from_file(uploaded_file)
+                except Exception as e:
+                    st.error(f"Error reading document: {e}")
+                    st.stop()
+
+                if not extracted_text:
+                    st.error("The uploaded document contains no readable text. Please try another file.")
+                    st.stop()
+
+                ai_prompt = f"""You are an expert freight and logistics compliance auditor. Conduct a rigorous, forensic audit of the attached freight document text.
 
 DOCUMENT CONTENT:
 \"\"\"
@@ -265,35 +452,35 @@ Scan every field and mark status clearly with [CLEAN] or [WARNING]:
 Provide a clear verdict: **APPROVED**, **HOLD FOR REVIEW**, or **REJECTED**, followed by the exact operational next step for the dispatch/billing manager.
 """
 
-            audit_container = st.empty()
-            full_report = ""
+                audit_container = st.empty()
+                full_report = ""
 
-            with st.spinner("Connecting to Groq High-Speed Engine..."):
-                try:
-                    groq_client = Groq(api_key=GROQ_API_KEY)
-                    stream = groq_client.chat.completions.create(
-                        model="openai/gpt-oss-120b",
-                        messages=[{"role": "user", "content": ai_prompt}],
-                        temperature=0.1,
-                        stream=True,
-                    )
+                with st.spinner("Connecting to Groq High-Speed Engine..."):
+                    try:
+                        groq_client = Groq(api_key=GROQ_API_KEY)
+                        stream = groq_client.chat.completions.create(
+                            model="openai/gpt-oss-120b",
+                            messages=[{"role": "user", "content": ai_prompt}],
+                            temperature=0.1,
+                            stream=True,
+                        )
 
-                    for chunk in stream:
-                        content = chunk.choices[0].delta.content or ""
-                        full_report += content
-                        audit_container.markdown(full_report)
+                        for chunk in stream:
+                            content = chunk.choices[0].delta.content or ""
+                            full_report += content
+                            audit_container.markdown(full_report)
 
-                    st.success("Audit Completed Successfully")
-                    pdf_output = create_pdf_report(full_report)
-                    st.download_button(
-                        label="📥 Download Audit Summary (.pdf)",
-                        data=pdf_output,
-                        file_name=f"FreightCheck_Audit_{uploaded_file.name}.pdf",
-                        mime="application/pdf",
-                        use_container_width=True
-                    )
+                        st.success("Audit Completed Successfully")
+                        pdf_output = create_pdf_report(full_report)
+                        st.download_button(
+                            label="📥 Download Audit Summary (.pdf)",
+                            data=pdf_output,
+                            file_name=f"FreightCheck_Audit_{uploaded_file.name}.pdf",
+                            mime="application/pdf",
+                            use_container_width=True
+                        )
 
-                except Exception as err:
-                    st.error(f"Audit Engine Error: {err}")
-    else:
-        st.info("Upload a document on the left or click a sample button below to run an instant audit.")
+                    except Exception as err:
+                        st.error(f"Audit Engine Error: {err}")
+        else:
+            st.info("Upload a document on the left or click a sample button below to run an instant audit.")
